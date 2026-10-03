@@ -1,0 +1,7 @@
+/.venv
+workflow.ipynb
+.env
+test.ipynb
+output.md
+/figures
+uv.lock
