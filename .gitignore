@@ -1,7 +1,8 @@
-/.venv
-workflow.ipynb
+.venv/
+__pycache__/
 .env
 test.ipynb
-output.md
-/figures
-uv.lock
+index/
+.deepeval/
+memory.db
+*.log
