@@ -1,16 +1,25 @@
 import csv
 import json
+import logging
 import re
+from functools import cache
 from pathlib import Path
 
 import docx
+import pymupdf
+import pymupdf4llm
 from docx.table import Table
+from rapidocr import RapidOCR
 
+pymupdf.set_messages(pylogging=True, pylogging_level=logging.INFO)
+
+CHART_VALUE = re.compile(r"^[$€]?\d[\d.,]*\s*(%|[A-Za-z]{1,6})?$")
 TXT_HEADING = re.compile(r"^(\d+\.\s+[A-Z]{2,}\b.*|Q\d+:.*)$")
 
 
 def to_markdown(path: Path) -> str:
     parsers = {
+        ".pdf": pdf_to_markdown,
         ".docx": docx_to_markdown,
         ".csv": csv_to_markdown,
         ".json": json_to_markdown,
@@ -21,6 +30,58 @@ def to_markdown(path: Path) -> str:
     if parser is None:
         raise ValueError(f"no parser for {path.name}")
     return parser(path).strip()
+
+
+def pdf_to_markdown(path: Path) -> str:
+    md = pymupdf4llm.to_markdown(str(path), ocr_dpi=300)
+    figures = iter(figure_texts(path))
+    md = re.sub(r"<!-- Start of picture text -->.*?<!-- End of picture text -->",
+                lambda m: f"Text in figure: {next(figures, '')}", md, flags=re.S)
+    md = re.sub(r"(?m)^Page \d+\s*$", "", md)
+    md = re.sub(r"(?m)^\*\*(\d+\.\s*[^*\n]+?):?\*\*:?\s*", r"## \1\n\n", md)
+    return re.sub(r"\n{3,}", "\n\n", md)
+
+
+@cache
+def ocr_engine() -> RapidOCR:
+    return RapidOCR()
+
+
+def figure_texts(path: Path) -> list[str]:
+    texts = []
+    with pymupdf.open(path) as pdf:
+        for page in pdf:
+            if not page.get_text().strip():
+                continue
+            for xref, *_ in page.get_images(full=True):
+                image = pymupdf.Pixmap(pdf, xref)
+                result = ocr_engine()(image.tobytes("png"))
+                if not result.txts:
+                    continue
+                labels = []
+                for box, text in zip(result.boxes, result.txts):
+                    x = round(box[:, 0].mean() / image.width * 100)
+                    y = round(box[:, 1].mean() / image.height * 100)
+                    labels.append((y, x, f"{text} [at {x},{y}]"))
+                text = " | ".join(label for *_, label in sorted(labels))
+                if pairs := stacked_pairs(result.boxes, result.txts):
+                    text += "\nLabels with the value printed right under them: " + "; ".join(pairs)
+                texts.append(text)
+    return texts
+
+
+def stacked_pairs(boxes, texts) -> list[str]:
+    spans = [(b[:, 0].min(), b[:, 0].max(), b[:, 1].min(), b[:, 1].max(), t) for b, t in zip(boxes, texts)]
+    pairs = []
+    for x0, x1, y0, y1, label in spans:
+        if CHART_VALUE.match(label):
+            continue
+        below = [(vy0 - y1, value) for vx0, vx1, vy0, vy1, value in spans
+                 if CHART_VALUE.match(value) and 0 <= vy0 - y1 < 0.5 * (y1 - y0)
+                 and min(x1, vx1) - max(x0, vx0) > 0.5 * min(x1 - x0, vx1 - vx0)]
+        if below:
+            pairs.append(f"{label}: {min(below)[1]}")
+    return pairs
 
 
 def docx_to_markdown(path: Path) -> str:
